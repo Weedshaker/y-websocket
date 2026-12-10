@@ -342,7 +342,7 @@ exports.setupWSConnection = (conn, req, { docName = req.url.slice(1).split('?')[
   // get doc, initialize if it does not exist yet
   const doc = getYDoc(docName, gc)
   // SST: know if the request is secure
-  hostAndPort.protocol = req.headers.origin.includes('https:') ? 'wss://' : 'ws://';
+  hostAndPort.protocol = req.headers.origin?.includes('https:') ? 'wss://' : 'ws://';
   [hostAndPort.host, hostAndPort.port] = req.headers.host.split(':')
   // SST: read keep-alive query parameter and delete the data after according timeouts
   if (keepAlive.has(doc.name)) clearTimeout(keepAlive.get(doc.name).timeout)
