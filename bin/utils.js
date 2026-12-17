@@ -161,7 +161,7 @@ class WSSharedDoc extends Y.Doc {
       if (removed.length && Array.isArray(notifications[name])) notifications[name] = notifications[name].filter(notification => !removed.some(message => message?.timestamp === notification.timestamp && (!notification.uid || notification.uid === message?.uid)))
       if (!lastAdded) return
         clearTimeout(timeoutIDs.get(name))
-      timeoutIDs.set(name, setTimeout(() => {
+        timeoutIDs.set(name, setTimeout(() => {
         let data
         if ((data = structuredClone(lastAdded)) && data.sendNotifications === true) {
           // limit text length
