@@ -155,11 +155,15 @@ class WSSharedDoc extends Y.Doc {
     // this.on('update', ...) does not register the specific change on the chat array but also grabs user changes and misses chat changes. https://docs.yjs.dev/api/y.doc#event-handler
     const chat =  this.getArray(`${name}-chat-test-1`)// this could be simply 'chat' but since it has been in use with the name 'chat-test-1', we can not change it without breaking all older chats. So keep it!
     chat.observe(yjsEvent => {
-      clearTimeout(timeoutIDs.get(name))
+      // read the lastAdded change to crdt before Yjs merge
+      const lastAdded = Array.from(yjsEvent.changes.added).slice(-1)[0]?.content?.getContent?.()[0]
+      const removed = Array.from(yjsEvent.changes.deleted).flatMap(item => item.content.getContent())
+      if (removed.length && Array.isArray(notifications[name])) notifications[name] = notifications[name].filter(notification => !removed.some(message => message?.timestamp === notification.timestamp && (!notification.uid || notification.uid === message?.uid)))
+      if (!lastAdded) return
+        clearTimeout(timeoutIDs.get(name))
       timeoutIDs.set(name, setTimeout(() => {
-        // TODO: Handle removed messages
         let data
-        if ((data = structuredClone(Array.from(yjsEvent?.changes?.added || []).slice(-1)[0]?.content?.arr?.[0] || {})) && data.sendNotifications === true) {
+        if ((data = structuredClone(lastAdded)) && data.sendNotifications === true) {
           // limit text length
           if (data?.text?.length > notificationsTextMax) {
             const textArr = [...data.text]
