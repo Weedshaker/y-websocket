@@ -38,6 +38,9 @@ try {
   } else if (process.env.VAPIDDETAILS_ONE && process.env.VAPIDDETAILS_TWO && process.env.VAPIDDETAILS_THREE) {
     webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE, process.env.VAPIDDETAILS_TWO, process.env.VAPIDDETAILS_THREE)
     pushEnabled = true
+  } else {
+    webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE || 'mailto: <weedshaker@starsystems.ch>', process.env.VAPIDDETAILS_TWO || 'BDky-QCE7l597P075T4kcg9ctjpR2h2RLmP8gnKWSkWlB_iJCIwK9Pny6W2GEkaFSq--ugcorrDVO_Bf9HuAQes', process.env.VAPIDDETAILS_THREE || 'sx2skDDFGHBHjuSnpbRSRnzG4Oary6bADJhvhLm_N8I')
+    pushEnabled = true
   }
 } catch (error) {
   console.warn('web-push: invalid VAPIDDETAILS_*', error.message)
