@@ -33,14 +33,14 @@ const crypto = require('crypto')
 // Without valid keys push is off; storing and /get-notifications keep working.
 let pushEnabled = false
 try {
-  if (process.env.VAPIDDETAILS_ONE && !/^(mailto:[^\s<>@]@[^\s<>@]|https:\/\/[^\s<>])$/.test(process.env.VAPIDDETAILS_ONE)) {
+  if (process.env.VAPIDDETAILS_ONE && !/^(mailto:[^\s<>@]+@[^\s<>@]+|https:\/\/[^\s<>])$/.test(process.env.VAPIDDETAILS_ONE)) {
     console.warn('web-push: VAPIDDETAILS_ONE must look like "mailto:name@host" or "https://host", Apple rejects other forms')
   } else if (process.env.VAPIDDETAILS_ONE && process.env.VAPIDDETAILS_TWO && process.env.VAPIDDETAILS_THREE) {
     webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE, process.env.VAPIDDETAILS_TWO, process.env.VAPIDDETAILS_THREE)
     pushEnabled = true
   } else {
     console.info('web-push: using default keys')
-    webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE || 'mailto: <weedshaker@starsystems.ch>', process.env.VAPIDDETAILS_TWO || 'BDky-QCE7l597P075T4kcg9ctjpR2h2RLmP8gnKWSkWlB_iJCIwK9Pny6W2GEkaFSq--ugcorrDVO_Bf9HuAQes', process.env.VAPIDDETAILS_THREE || 'sx2skDDFGHBHjuSnpbRSRnzG4Oary6bADJhvhLm_N8I')
+    webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE || 'mailto:<weedshaker@starsystems.ch>', process.env.VAPIDDETAILS_TWO || 'BDky-QCE7l597P075T4kcg9ctjpR2h2RLmP8gnKWSkWlB_iJCIwK9Pny6W2GEkaFSq--ugcorrDVO_Bf9HuAQes', process.env.VAPIDDETAILS_THREE || 'sx2skDDFGHBHjuSnpbRSRnzG4Oary6bADJhvhLm_N8I')
     pushEnabled = true
   }
 } catch (error) {

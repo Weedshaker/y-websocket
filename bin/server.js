@@ -92,7 +92,7 @@ const server = http.createServer((request, response) => {
       } else {
         // a subscription must look like a real one: https endpoint (the server POSTs to it on every message) and the two keys
         const isSubscription = typeof body?.endpoint === 'string' && body.endpoint.length < 2048 && /^https:\/\/[^/\s]+\//.test(body.endpoint) && typeof body.keys?.p256dh === 'string' && typeof body.keys?.auth === 'string'
-        if (!body || typeof body.room !== 'string' || !body.room || (request.url === 'subscribe' && !isSubscription)) {
+        if (!body || typeof body.room !== 'string' || !body.room || (request.url === '/subscribe' && !isSubscription)) {
           response.writeHead(400, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Connection': 'close' })
           response.end('body payload requires the property room, userVisibleOnly and applicationServerKey as string!', () => request.destroy())
           return
