@@ -39,6 +39,7 @@ try {
     webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE, process.env.VAPIDDETAILS_TWO, process.env.VAPIDDETAILS_THREE)
     pushEnabled = true
   } else {
+    console.info('web-push: using default keys')
     webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE || 'mailto: <weedshaker@starsystems.ch>', process.env.VAPIDDETAILS_TWO || 'BDky-QCE7l597P075T4kcg9ctjpR2h2RLmP8gnKWSkWlB_iJCIwK9Pny6W2GEkaFSq--ugcorrDVO_Bf9HuAQes', process.env.VAPIDDETAILS_THREE || 'sx2skDDFGHBHjuSnpbRSRnzG4Oary6bADJhvhLm_N8I')
     pushEnabled = true
   }
