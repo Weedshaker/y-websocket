@@ -96,6 +96,12 @@ messageHandlers[messageAuth] = (
 
 // @todo - this should depend on awareness.outdatedTime
 const messageReconnectTimeout = 30000
+// give up on a socket which hangs in CONNECTING (iOS Safari fires no event in that case)
+const connectTimeout = 10000
+// after a resume, an open socket has to answer a sync request within this time
+const probeTimeout = 5000
+// let iOS bring its network back up before using it
+const resumeDelay = 400
 
 /**
  * @param {WebsocketProvider} provider
@@ -124,6 +130,78 @@ const readMessage = (provider, buf, emitSynced) => {
 }
 
 /**
+ * Drop a socket and schedule the reconnect right away, without waiting for `onclose`,
+ * which WebKit does not reliably fire.
+ *
+ * @param {WebsocketProvider} provider
+ * @param {WebSocket?} ws
+ * @param {CloseEvent?} event null when closed by ourselves
+ */
+const closeWS = (provider, ws, event) => {
+  if (ws === null || ws !== provider.ws) return
+  provider.ws = null
+  ws.onopen = ws.onmessage = ws.onclose = null
+  ws.onerror = () => {}
+  ws.close()
+  clearTimeout(provider._probeTimeout)
+  provider.wsconnecting = false
+  provider.emit('connection-close', [event, provider])
+  if (provider.wsconnected) {
+    provider.wsconnected = false
+    provider.synced = false
+    // update awareness (all users except local left)
+    awarenessProtocol.removeAwarenessStates(
+      provider.awareness,
+      Array.from(provider.awareness.getStates().keys()).filter((client) =>
+        client !== provider.doc.clientID
+      ),
+      provider
+    )
+    provider.emit('status', [{
+      status: 'disconnected'
+    }])
+  } else {
+    provider.wsUnsuccessfulReconnects++
+  }
+  // Start with no reconnect timeout and increase timeout by
+  // using exponential backoff starting with 100ms
+  clearTimeout(provider._reconnectTimeout)
+  provider._reconnectTimeout = setTimeout(
+    setupWS,
+    math.min(
+      math.pow(2, provider.wsUnsuccessfulReconnects) * 100,
+      provider.maxBackoffTime
+    ),
+    provider
+  )
+}
+
+/**
+ * The page is visible or online again: replace a pending socket, probe an open one.
+ *
+ * @param {WebsocketProvider} provider
+ */
+const resumeWS = (provider) => {
+  if (!provider.shouldConnect) return
+  const ws = provider.ws
+  if (ws !== null && provider.wsconnected && ws.readyState === ws.OPEN) {
+    const probeStart = time.getUnixTime()
+    const encoder = encoding.createEncoder()
+    encoding.writeVarUint(encoder, messageSync)
+    syncProtocol.writeSyncStep1(encoder, provider.doc)
+    ws.send(encoding.toUint8Array(encoder)) // the server always answers with sync step 2
+    clearTimeout(provider._probeTimeout)
+    provider._probeTimeout = setTimeout(() => {
+      if (provider.wsLastMessageReceived < probeStart) closeWS(provider, ws, null)
+    }, probeTimeout)
+  } else {
+    closeWS(provider, ws, null)
+    clearTimeout(provider._reconnectTimeout)
+    setupWS(provider)
+  }
+}
+
+/**
  * @param {WebsocketProvider} provider
  */
 const setupWS = (provider) => {
@@ -132,6 +210,7 @@ const setupWS = (provider) => {
     websocket.binaryType = 'arraybuffer'
     provider.ws = websocket
     provider.wsconnecting = true
+    provider._connectStart = time.getUnixTime()
     provider.wsconnected = false
     provider.synced = false
 
@@ -145,38 +224,7 @@ const setupWS = (provider) => {
     websocket.onerror = (event) => {
       provider.emit('connection-error', [event, provider])
     }
-    websocket.onclose = (event) => {
-      provider.emit('connection-close', [event, provider])
-      provider.ws = null
-      provider.wsconnecting = false
-      if (provider.wsconnected) {
-        provider.wsconnected = false
-        provider.synced = false
-        // update awareness (all users except local left)
-        awarenessProtocol.removeAwarenessStates(
-          provider.awareness,
-          Array.from(provider.awareness.getStates().keys()).filter((client) =>
-            client !== provider.doc.clientID
-          ),
-          provider
-        )
-        provider.emit('status', [{
-          status: 'disconnected'
-        }])
-      } else {
-        provider.wsUnsuccessfulReconnects++
-      }
-      // Start with no reconnect timeout and increase timeout by
-      // using exponential backoff starting with 100ms
-      setTimeout(
-        setupWS,
-        math.min(
-          math.pow(2, provider.wsUnsuccessfulReconnects) * 100,
-          provider.maxBackoffTime
-        ),
-        provider
-      )
-    }
+    websocket.onclose = (event) => closeWS(provider, websocket, event)
     websocket.onopen = () => {
       provider.wsLastMessageReceived = time.getUnixTime()
       provider.wsconnecting = false
@@ -288,6 +336,13 @@ export class WebsocketProvider extends Observable {
      */
     this.ws = null
     this.wsLastMessageReceived = 0
+    this._connectStart = 0
+    /** @type {any} */
+    this._reconnectTimeout = undefined
+    /** @type {any} */
+    this._probeTimeout = undefined
+    /** @type {any} */
+    this._resumeTimeout = undefined
     /**
      * Whether to connect to other peers or not
      * @type {boolean}
@@ -350,17 +405,25 @@ export class WebsocketProvider extends Observable {
       )
       broadcastMessage(this, encoding.toUint8Array(encoder))
     }
-    this._unloadHandler = () => {
+    this._exitHandler = () => {
       awarenessProtocol.removeAwarenessStates(
         this.awareness,
         [doc.clientID],
-        'window unload'
+        'app closed'
       )
     }
+    // several events fire on one resume, act once
+    this._resumeHandler = () => {
+      clearTimeout(this._resumeTimeout)
+      if (document.visibilityState === 'visible') {
+        this._resumeTimeout = setTimeout(resumeWS, resumeDelay, this)
+      }
+    }
     if (typeof window !== 'undefined') {
-      window.addEventListener('unload', this._unloadHandler)
+      document.addEventListener('visibilitychange', this._resumeHandler)
+      window.addEventListener('online', this._resumeHandler)
     } else if (typeof process !== 'undefined') {
-      process.on('exit', this._unloadHandler)
+      process.on('exit', this._exitHandler)
     }
     awareness.on('update', this._awarenessUpdateHandler)
     this._checkInterval = /** @type {any} */ (setInterval(() => {
@@ -371,7 +434,12 @@ export class WebsocketProvider extends Observable {
       ) {
         // no message received in a long time - not even your own awareness
         // updates (which are updated every 15 seconds)
-        /** @type {WebSocket} */ (this.ws).close()
+        closeWS(this, this.ws, null)
+      } else if (
+        this.wsconnecting &&
+        connectTimeout < time.getUnixTime() - this._connectStart
+      ) {
+        closeWS(this, this.ws, null)
       }
     }, messageReconnectTimeout / 10))
     if (connect) {
@@ -401,9 +469,10 @@ export class WebsocketProvider extends Observable {
     clearInterval(this._checkInterval)
     this.disconnect()
     if (typeof window !== 'undefined') {
-      window.removeEventListener('unload', this._unloadHandler)
+      document.removeEventListener('visibilitychange', this._resumeHandler)
+      window.removeEventListener('online', this._resumeHandler)
     } else if (typeof process !== 'undefined') {
-      process.off('exit', this._unloadHandler)
+      process.off('exit', this._exitHandler)
     }
     this.awareness.off('update', this._awarenessUpdateHandler)
     this.doc.off('update', this._updateHandler)
@@ -473,9 +542,9 @@ export class WebsocketProvider extends Observable {
   disconnect () {
     this.shouldConnect = false
     this.disconnectBc()
-    if (this.ws !== null) {
-      this.ws.close()
-    }
+    closeWS(this, this.ws, null)
+    clearTimeout(this._reconnectTimeout)
+    clearTimeout(this._resumeTimeout)
   }
 
   connect () {
