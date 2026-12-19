@@ -55,11 +55,22 @@ const server = http.createServer((request, response) => {
     return
   } else if (request.url === '/subscribe' || request.url === '/unsubscribe' || request.url === '/get-notifications') {
     let body = ''
-    request.on('data', chunk => body += chunk)
+    let tooLarge = false
+    request.on('data', chunk => {
+      if (tooLarge) return
+      body += chunk
+      // subscription and room lists are small; stop reading anything bigger
+      if (body.length > 65536) {
+        tooLarge = true
+        response.writeHead(413, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Connection': 'close' })
+        response.end('payload too large', () => request.destroy())
+      }
+    })
     request.on('end', () => {
+      if (tooLarge) return
       if (!body) {
-        response.writeHead(400, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' })
-        response.end('requires body aka payload')
+        response.writeHead(400, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Connection': 'close' })
+        response.end('requires body aka payload', () => request.destroy())
         return
       }
       try {
@@ -79,9 +90,11 @@ const server = http.createServer((request, response) => {
         response.end(JSON.stringify(result))
         return
       } else {
-        if (!body || !body.room) {
-          response.writeHead(400, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' })
-          response.end('body payload requires the property room, userVisibleOnly and applicationServerKey as string!')
+        // a subscription must look like a real one: https endpoint (the server POSTs to it on every message) and the two keys
+        const isSubscription = typeof body?.endpoint === 'string' && body.endpoint.length < 2048 && /^https:\/\/[^/\s]+\//.test(body.endpoint) && typeof body.keys?.p256dh === 'string' && typeof body.keys?.auth === 'string'
+        if (!body || typeof body.room !== 'string' || !body.room || (request.url === 'subscribe' && !isSubscription)) {
+          response.writeHead(400, { 'Content-Type': 'text/plain', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Connection': 'close' })
+          response.end('body payload requires the property room, userVisibleOnly and applicationServerKey as string!', () => request.destroy())
           return
         }
         const room = body.room
@@ -91,9 +104,22 @@ const server = http.createServer((request, response) => {
           ? subscription.findIndex(sub => JSON.stringify(sub.keys) === JSON.stringify(body.keys))
           : -1
         if (request.url === '/subscribe') {
-          // subscribe
+          // keep only what the push needs; origin (the DCN web app that subscribed) is the notification's navigate target
+          body = {
+            endpoint: body.endpoint,
+            expirationTime: body.expirationTime ?? null,
+            keys: { p256dh: body.keys.p256dh, auth: body.keys.auth },
+            uid: typeof body.uid === 'string' ? body.uid : undefined,
+            origin: /^https?:\/\/[^/\s]+$/.test(request.headers.origin || '') ? request.headers.origin : undefined
+          }
+          // subscribe; the same keys again replace the entry (new uid / origin)
           if (subscription) {
-            if (getIndex() === -1) subscription.push(body)
+            const index = getIndex()
+            if (index === -1) {
+              subscription.push(body)
+            } else {
+              subscription[index] = body
+            }
           } else {
             subscriptions.set(room, [body])
           }

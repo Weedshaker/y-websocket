@@ -27,7 +27,52 @@ const notificationsMax = 10
 const notificationsTextMax = 10
 const webpush = require('web-push')
 // https://vapidkeys.com/
-webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE || 'mailto: <weedshaker@starsystems.ch>', process.env.VAPIDDETAILS_TWO || 'BDky-QCE7l597P075T4kcg9ctjpR2h2RLmP8gnKWSkWlB_iJCIwK9Pny6W2GEkaFSq--ugcorrDVO_Bf9HuAQes', process.env.VAPIDDETAILS_THREE || 'sx2skDDFGHBHjuSnpbRSRnzG4Oary6bADJhvhLm_N8I')
+const crypto = require('crypto')
+// VAPID keys only from the environment: the private key must never be in the repo. All DCN servers share one key pair,
+// its public key is Environment.notificationPublicKey. Subject: "mailto:name@host" or an https URL, no spaces or <> (Apple rejects it).
+// Without valid keys push is off; storing and /get-notifications keep working.
+let pushEnabled = false
+try {
+  if (process.env.VAPIDDETAILS_ONE && !/^(mailto:[^\s<>@]@[^\s<>@]|https:\/\/[^\s<>])$/.test(process.env.VAPIDDETAILS_ONE)) {
+    console.warn('web-push: VAPIDDETAILS_ONE must look like "mailto:name@host" or "https://host", Apple rejects other forms')
+  } else if (process.env.VAPIDDETAILS_ONE && process.env.VAPIDDETAILS_TWO && process.env.VAPIDDETAILS_THREE) {
+    webpush.setVapidDetails(process.env.VAPIDDETAILS_ONE, process.env.VAPIDDETAILS_TWO, process.env.VAPIDDETAILS_THREE)
+    pushEnabled = true
+  }
+} catch (error) {
+  console.warn('web-push: invalid VAPIDDETAILS_*', error.message)
+}
+if (!pushEnabled) console.warn('web-push off: set VAPIDDETAILS_ONE (subject), VAPIDDETAILS_TWO (public key), VAPIDDETAILS_THREE (private key)')
+// push service options: chat is urgent, stale after a day; topic = one undelivered push per room (also collapses the same message from several servers)
+const serverStart = Date.now()
+const pushOptions = room => ({ TTL: 86400, urgency: 'high', topic: crypto.createHash('sha256').update(room).digest('base64url').slice(0, 32) })
+// Declarative Web Push (Safari 18.4): the system shows `notification` even when the service worker doesn't (no silent-push revocation);
+// "mutable" still wakes the service worker to replace it. Other browsers hand the same JSON to the service worker's push event.
+// Push payloads are capped at about 4 KB (after encryption), so only the fields the service worker needs go in, never the whole message.
+const pushPayload = (notification, subscription) => {
+  const nickname = typeof notification.nickname === 'string' ? notification.nickname.slice(0, 64) : ''
+  const text = typeof notification.text === 'string' ? notification.text : ''
+  const data = { room: notification.room, type: notification.type, hostAndPort: notification.hostAndPort, uid: notification.uid, nickname, text, timestamp: notification.timestamp, sendNotifications: notification.sendNotifications }
+  const payload = {
+    web_push: 8030,
+    notification: {
+      title: `Update @${notification.room}${nickname ? ` by ${nickname}` : ''}!`,
+      body: text || `There has been an update in the room: ${notification.room}`,
+      navigate: `${subscription.origin || 'https://decentral.ninja'}/?page=/chat&websocket-url=${encodeURIComponent(`${notification.hostAndPort}?keep-alive=86400000`)}&room=${encodeURIComponent(notification.room)}`,
+      tag: [notification.room, notification.uid, notification.timestamp].join('|'),
+      data
+    },
+    mutable: true
+  }
+  const json = JSON.stringify(payload)
+  if (Buffer.byteLength(json) < 3000) return json
+  // a very long room name: drop the optional parts
+  payload.notification.title = 'Update!'
+  payload.notification.body = 'There has been an update in a room.'
+  delete data.nickname
+  delete data.text
+  return JSON.stringify(payload)
+}
 const subscriptions = exports.subscriptions = new Map()
 const notifications = exports.notifications = {}
 const hostAndPort = exports.hostAndPort = {
@@ -152,58 +197,78 @@ class WSSharedDoc extends Y.Doc {
     }
     // SST: Notification
     const timeoutIDs = new Map()
+    // name is the websocket URL path, percent-encoded ("chat-with%20space"); the clients name the array, subscribe and fetch with the decoded room
+    let room = name
+    try {
+      room = decodeURIComponent(name)
+    } catch (error) {}
     // this.on('update', ...) does not register the specific change on the chat array but also grabs user changes and misses chat changes. https://docs.yjs.dev/api/y.doc#event-handler
-    const chat =  this.getArray(`${name}-chat-test-1`)// this could be simply 'chat' but since it has been in use with the name 'chat-test-1', we can not change it without breaking all older chats. So keep it!
+    const chat =  this.getArray(`${room}-chat-test-1`)// this could be simply 'chat' but since it has been in use with the name 'chat-test-1', we can not change it without breaking all older chats. So keep it!
     chat.observe(yjsEvent => {
-      // read the lastAdded change to crdt before Yjs merge
-      const lastAdded = Array.from(yjsEvent.changes.added).slice(-1)[0]?.content?.getContent?.()[0]
+      // read the changes now, before Yjs merges the items; one item can hold several messages
+      const added = Array.from(yjsEvent.changes.added).flatMap(item => item.content.getContent())
       const removed = Array.from(yjsEvent.changes.deleted).flatMap(item => item.content.getContent())
-      if (removed.length && Array.isArray(notifications[name])) notifications[name] = notifications[name].filter(notification => !removed.some(message => message?.timestamp === notification.timestamp && (!notification.uid || notification.uid === message?.uid)))
-      if (!lastAdded) return
-        clearTimeout(timeoutIDs.get(name))
-        timeoutIDs.set(name, setTimeout(() => {
-        let data
-        if ((data = structuredClone(lastAdded)) && data.sendNotifications === true) {
+      if (removed.length && Array.isArray(notifications[room])) notifications[room] = notifications[room].filter(notification => !removed.some(message => message?.timestamp === notification.timestamp && (!notification.uid || notification.uid === message?.uid)))
+      // only fresh messages: after a restart a reconnecting client syncs the whole old history again
+      const fresh = added.filter(message => message?.sendNotifications === true && Number.isFinite(message.timestamp) && Math.abs(Date.now() - message.timestamp) < 600000)
+      if (!fresh.length) return
+      // collect every message of the 1 s window (a plain debounce kept only the last one)
+      const pending = timeoutIDs.get(room) || { messages: [] }
+      clearTimeout(pending.id)
+      pending.messages.push(...fresh)
+      timeoutIDs.set(room, pending)
+      pending.id = setTimeout(() => {
+        timeoutIDs.delete(room)
+        // a doc loaded again (the room was empty for a while) gets its recent messages synced in again: skip the known ones
+        const known = new Set((notifications[room] || []).map(notification => notification.timestamp))
+        const stored = pending.messages.filter(message => !known.has(message.timestamp)).sort((a, b) => a.timestamp - b.timestamp).map(message => {
+          const data = structuredClone(message)
           // limit text length
-          if (data?.text?.length > notificationsTextMax) {
+          if (typeof data.text === 'string' && data.text.length > notificationsTextMax) {
             const textArr = [...data.text]
             textArr.length = notificationsTextMax
             data.text = textArr.join('') + '...'
           }
           const notification = {
-            room: name,
+            room,
             type: 'update',
             hostAndPort: `${hostAndPort.protocol}${hostAndPort.host}${hostAndPort.port ? `:${hostAndPort.port}` : ''}`,
             ...data
           }
-          if (subscriptions.has(name)) {
-            const list = subscriptions.get(name)
-            if (!list.length) return
-            Promise.allSettled(list.map(subscription => webpush.sendNotification(subscription, JSON.stringify(notification)))).then(results => {
-              const dead = new Set()
-              results.forEach((result, i) => {
-                if (result.status === 'rejected') {
-                  const statusCode = result.reason?.statusCode
-                  if (statusCode === 404 || statusCode === 410) {
-                    dead.add(list[i])
-                  } else {
-                    console.warn('webpush error (not pruning)', name, statusCode, result.reason?.body || result.reason?.message)
-                  }
-                }
-              })
-              if (dead.size) subscriptions.set(name, subscriptions.get(name).filter(sub => !dead.has(sub)))
-            })
-          }
-          if (Array.isArray(notifications[name])) {
-            // only keep the last notification
-            if (notifications[name][0]) notifications[name][0] = {timestamp: notifications[name][0].timestamp}
-            notifications[name].unshift(notification)
-            if (notifications[name].length > notificationsMax) notifications[name].length = notificationsMax // don't store more than notificationsMax notifications
+          // every message gets stored
+          if (Array.isArray(notifications[room])) {
+            // only the newest notification stays complete
+            if (notifications[room][0]) notifications[room][0] = { timestamp: notifications[room][0].timestamp }
+            notifications[room].unshift(notification)
+            if (notifications[room].length > notificationsMax) notifications[room].length = notificationsMax // don't store more than notificationsMax notifications
           } else {
-            notifications[name] = [notification]
+            notifications[room] = [notification]
           }
-        }
-      }, 1000))
+          return notification
+        })
+        if (!pushEnabled || !subscriptions.has(room)) return
+        // one push per subscriber and 1 s window: the newest message which is not the subscriber's own
+        const list = []
+        subscriptions.get(room).forEach(subscription => {
+          // messages older than this process came in by resync after a restart; the other servers pushed them already
+          const notification = stored.findLast(notification => notification.timestamp >= serverStart && (!subscription.uid || subscription.uid !== notification.uid))
+          if (notification) list.push([subscription, notification])
+        })
+        Promise.allSettled(list.map(([subscription, notification]) => webpush.sendNotification(subscription, pushPayload(notification, subscription), pushOptions(room)))).then(results => {
+          const dead = new Set()
+          results.forEach((result, i) => {
+            if (result.status === 'rejected') {
+              const statusCode = result.reason?.statusCode
+              if (statusCode === 404 || statusCode === 410) {
+                dead.add(list[i][0])
+              } else {
+                console.warn('webpush error (not pruning)', room, statusCode, result.reason?.body || result.reason?.message)
+              }
+            }
+          })
+          if (dead.size) subscriptions.set(room, subscriptions.get(room).filter(subscription => !dead.has(subscription)))
+        })
+      }, 1000)
     })
   }
 }
